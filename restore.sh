@@ -154,6 +154,7 @@ For 32-bit devices compatible with restores/downgrades (see README):
     --multipatch              Enable multipatch to get past "gas gauge" error (aka error 29 in iTunes)
                               This patch also attempts to get past "invalid ticket" error
     --memory                  Enable memory option for creating IPSW
+    --nand-patch              Enable later NAND option (iPhone 4S DRA v6 to iOS 5.x only)
     --pwned-dfu               Assume that device is in pwned DFU mode
     --pwned-recovery          Assume that device is in pwned recovery mode (experimental)
     --ra1n-timeout=<value>    Set RA1N_ABORT_TIMEOUT for litera1n A6(X) (recommended: 1000000)
@@ -894,6 +895,9 @@ version_get() {
 }
 
 version_check() {
+    # Disabled in the n94-8GB-5 fork: never phone home to upstream or
+    # offer an update that would wipe local patches (git reset --hard).
+    return
     if [[ $no_version_check == 1 && ! -e ../resources/new ]]; then
         warn "No version check flag detected, update check is disabled and no support will be provided."
         return
@@ -3304,6 +3308,25 @@ ipsw_preference_set() {
         echo
     fi
 
+    if [[ $device_target_drav6 != 1 || $device_type != "iPhone4,1" || ( $device_target_vers != "5.0"* && $device_target_vers != "5.1"* ) ]]; then
+        ipsw_nand_patch=
+    elif [[ -z $ipsw_nand_patch ]]; then
+        input "Later iPhone 4S NAND Option"
+        print "* Later iPhone 4S hardware (8GB models, for example) has a NAND that stock iOS 5 cannot use."
+        print "* The n94-8gb-5 target IPSW already contains the NAND patches for iBoot/kernel."
+        print "* When enabled, the baseband firmware is also linked to the path where iOS 5 looks for it,"
+        print "  without which the baseband does not come up and activation fails on 5.0/5.1."
+        print "* This option is disabled by default (N). Enable it only if your device needs it."
+        select_yesno "Enable this option?" 0
+        if [[ $? != 0 ]]; then
+            log "Later NAND option enabled by user."
+            ipsw_nand_patch=1
+        else
+            log "Later NAND option disabled."
+        fi
+        echo
+    fi
+
     if [[ $ipsw_jailbreak == 1 && -z $ipsw_stashing ]]; then
         input "Stashing to free up space on system partition"
         print "* When enabled, Cydia will move some components to the data partition on its first run."
@@ -3580,8 +3603,10 @@ ipsw_verify() {
         fi
         if [[ $build_id == "$device_base_build" ]]; then
             ipsw_base_validate=1
+            device_base_sha1="$IPSWSHA1L"
         else
             ipsw_validate=1
+            device_target_sha1="$IPSWSHA1L"
         fi
         return 1
     fi
@@ -3865,7 +3890,15 @@ ipsw_prepare_keys() {
         ;;
 
         "RestoreDeviceTree" | "RestoreLogo" )
-            echo "<key>$comp</key><dict><key>File</key><string>$all_flash/$name</string><key>IV</key><string>$iv</string><key>Key</key><string>$key</string><key>DecryptPath</key><string>Downgrade/$comp</string>" >> $NewPlist
+            if [[ $device_type == "iPhone4,1" && $device_target_build == "8F191" && $comp == "RestoreDeviceTree" ]]; then
+                # iOS 4.3 port: iBEC verifies the DeviceTree Img3 signature, so
+                # send the encrypted/signed Img3 as-is instead of a plaintext DT.
+                log "iOS 4.3 port: keeping RestoreDeviceTree encrypted (signed Img3)"
+                no_decrypt=1
+                echo "<key>$comp</key><dict><key>File</key><string>$all_flash/$name</string><key>IV</key><string>$iv</string><key>Key</key><string>$key</string>" >> $NewPlist
+            else
+                echo "<key>$comp</key><dict><key>File</key><string>$all_flash/$name</string><key>IV</key><string>$iv</string><key>Key</key><string>$key</string><key>DecryptPath</key><string>Downgrade/$comp</string>" >> $NewPlist
+            fi
         ;;
 
         "RestoreKernelCache" )
@@ -3890,7 +3923,7 @@ ipsw_prepare_keys() {
             echo "<key>WTF 2</key><dict><key>File</key><string>Firmware/dfu/WTF.s5l8900xall.RELEASE.dfu</string><key>Patch</key><string>WTF.s5l8900xall.RELEASE.patch</string>" >> $NewPlist
         ;;
     esac
-    if [[ $2 != "old" ]]; then
+    if [[ $2 != "old" && $no_decrypt != 1 ]]; then
         echo "<key>Decrypt</key><true/>" >> $NewPlist
     fi
     echo "</dict>" >> $NewPlist
@@ -4199,7 +4232,11 @@ ipsw_prepare_bundle() {
         echo "<key>Firmware</key><dict>" >> $NewPlist
         ipsw_prepare_keys iBSS $1
         ipsw_prepare_keys RestoreDeviceTree $1
-        ipsw_prepare_keys RestoreKernelCache $1
+        if [[ $device_type == "iPhone4,1" && $build == "8F191" ]]; then
+            : # 4.3 port: n94 kernelcache key is unpublished, keep the encrypted copy as-is
+        else
+            ipsw_prepare_keys RestoreKernelCache $1
+        fi
         ipsw_prepare_keys RestoreRamdisk $1
         echo "</dict>" >> $NewPlist
     elif [[ $ipsw_isbeta_needspatch == 1 ]]; then
@@ -4685,7 +4722,19 @@ patch_iboot() {
     fi
     mv $iboot_name iBoot.orig
     "$dir/xpwntool" iBoot.orig iBoot.dec -iv $iboot_iv -k $iboot_key
-    "$dir/iBoot32Patcher" iBoot.dec iBoot.pwned $rsa "$@"
+    local iboot_args=("$@")
+    if [[ " ${iboot_args[*]} " == *" --433 "* ]] && strings iBoot.dec 2>/dev/null | grep -q "iBoot-1537"; then
+        # --433 patches the jump to iBoot in a 4.3-era iBoot; the 6.1.3 donor
+        # iBoot has iBoot-1537 and does not have that code. Drop the flag
+        # instead of aborting (powdersn0w patches the donor iBoot2 itself).
+        log "Dropping --433: target iBoot is not 4.3-era (iBoot-1537)"
+        local filtered=()
+        for arg in "${iboot_args[@]}"; do
+            [[ $arg != "--433" ]] && filtered+=("$arg")
+        done
+        iboot_args=("${filtered[@]}")
+    fi
+    "$dir/iBoot32Patcher" iBoot.dec iBoot.pwned $rsa "${iboot_args[@]}"
     if [[ ! -s iBoot.pwned ]]; then
         error "Failed to patch iBoot."
     fi
@@ -5834,9 +5883,13 @@ ipsw_prepare_ios4powder() {
     fi
     [[ -n $device_bootargs ]] && bootargs+=" $device_bootargs"
     ExtraArr+=("-b" "$bootargs")
-    patch_iboot "${ExtraArr[@]}"
+    if [[ $device_type == "iPhone4,1" && $device_target_build == "8F191" && $N94_BOOTCHAIN43 != 1 ]]; then
+        log "Skipping iBoot patch for iOS 4.3 port (powdersn0w patches the donor iBoot2)"
+    else
+        patch_iboot "${ExtraArr[@]}"
 
-    tar -rvf src/bin.tar iBoot
+        tar -rvf src/bin.tar iBoot
+    fi
     if [[ $device_type == "iPad1,1" ]]; then
         cp iBoot iBEC
         tar -cvf iBoot.tar iBEC
@@ -5876,7 +5929,9 @@ ipsw_prepare_ios4powder() {
     fi
 
     log "Add all to custom IPSW"
-    if [[ $device_type != "iPad1,1" ]]; then
+    if [[ $device_type == "iPhone4,1" && $device_target_build == "8F191" && $N94_BOOTCHAIN43 != 1 ]]; then
+        : # iBoot2 already created by powdersn0w from the donor iBoot
+    elif [[ $device_type != "iPad1,1" ]]; then
         cp iBoot $all_flash/iBoot2.${device_model}ap.RELEASE.img3
     fi
     zip -r0 temp.ipsw $all_flash/* Firmware/dfu/* $ramdisk_name
@@ -5984,6 +6039,13 @@ ipsw_prepare_powder() {
     fi
     if [[ $device_actrec == 1 ]]; then
         ExtraArgs+=" ../saved/$device_type/activation-$device_ecid.tar"
+    fi
+    if [[ $ipsw_nand_patch == 1 && $device_type != "$device_disable_bbupdate" ]]; then
+        # ios 5 looks for the personalized baseband firmware here, the restore writes it to the ios 6+ path
+        mkdir -p usr/standalone/firmware
+        ln -s ../../local/standalone/firmware/Baseband/Trek/Trek-personalized.zip usr/standalone/firmware/Trek-personalized.zip
+        tar -cvf trek-personalized.tar usr/standalone/firmware
+        JBFiles+=(trek-personalized.tar)
     fi
     ipsw_prepare_partition_script
     if [[ $hacktivate_dap == 1 ]]; then
@@ -6504,6 +6566,15 @@ restore_idevicerestore() {
         first   ) cp "$shsh_path" shsh/$device_ecid-$device_type-5.1.1.shsh;;
         special ) cp "$shsh_path" shsh/$device_ecid-$device_type-$device_base_vers.shsh;;
     esac
+    if [[ $device_type == "iPhone4,1" && $device_target_build == "8F191" && $device_mode == "DFU" ]]; then
+        # iOS 4.3 port: the kloader pwned iBSS ignores iBSS re-uploads (even
+        # stock signed ones), but it does execute iBEC.  Preload the patched
+        # iBEC so idevicerestore starts from Recovery and skips iBSS.
+        log "iOS 4.3 port: preloading iBEC to skip the iBSS stage"
+        file_extract_from_archive "$ipsw_custom.ipsw" "Firmware/dfu/iBEC.${device_model}ap.RELEASE.dfu"
+        $irecovery -f "iBEC.${device_model}ap.RELEASE.dfu"
+        device_find_mode Recovery
+    fi
     if [[ $device_type == "iPad"* && $device_pwnrec != 1 ]] &&
        [[ $target_vers_maj == 3 || $target_vers_maj == 4 ]]; then
         if [[ $device_type == "iPad1,1" ]]; then
@@ -10728,6 +10799,7 @@ ipsw_custom_set() {
             ipsw_custom+="0"
         elif [[ $device_target_drav6 == 1 ]]; then
             ipsw_custom+="6"
+            [[ $ipsw_nand_patch == 1 ]] && ipsw_custom+="N"
         fi
     fi
     if [[ $device_target_tethered == 1 ]]; then
@@ -10999,7 +11071,9 @@ menu_ipsw_browse() {
         [[ $? != 0 ]] && return
     elif [[ $1 != "custom" ]]; then
         ipsw_verify "$newpath" "$device_target_build"
-        [[ -n $versionc && $? != 0 ]] && return
+        if [[ -n $versionc && $? != 0 ]]; then
+            log "IPSW SHA1 mismatch accepted (modified IPSW); continuing with selected file."
+        fi
     fi
     ipsw_path="$newpath"
 }
@@ -13330,6 +13404,7 @@ for i in "$@"; do
         "--jailbreak"       ) ipsw_jailbreak=1;;
         "--gasgauge-patch" | "--multipatch") ipsw_gasgauge_patch=1;;
         "--memory"          ) ipsw_memory=1;;
+        "--nand-patch"      ) ipsw_nand_patch=1;;
         "--pwned-dfu"       ) device_pwndfu=1;;
         "--pwned-recovery"  ) device_pwnrec=1;;
         "--ra1n-timeout="*  ) device_ra1n_timeout="${i#*=}";;
